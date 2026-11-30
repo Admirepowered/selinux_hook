@@ -42,4 +42,9 @@
         pr_info("unhook %s\n", #func); \
     }
 
+/* Finalize step driven by the post-fs-data "after" event (ported from
+ * KernelPatch's selinux_hide_post_fs_data): the clean deep copy is already in
+ * place, so switch the filters to it and flush any deferred write_op install. */
+int selinux_hook_enable_clean_policy(void);
+
 #endif /* __SELINUX_HOOK_H */

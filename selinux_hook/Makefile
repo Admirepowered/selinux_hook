@@ -1,4 +1,4 @@
-SELINUX_VERSION := 1.1.7
+SELINUX_VERSION := 1.2.0
 
 ifndef KP_DIR
     KP_DIR = ../KernelPatch
@@ -33,9 +33,9 @@ CFLAGS += -std=gnu99
 
 INCLUDE_DIRS := . include patch/include linux linux/include linux/security/selinux/include linux/arch/arm64/include linux/tools/arch/arm64/include
 
-INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir))
+INCLUDE_FLAGS := -I. $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir))
 
-objs := selinux_hook.o
+objs := selinux_hook.o selinux_sepolicy.o selinux_event.o
 
 all: selinux_hook_$(SELINUX_VERSION).kpm
 

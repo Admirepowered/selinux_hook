@@ -23,6 +23,12 @@
 #include <hook.h>
 #include <kpmodule.h>
 #include <kputils.h>
+#include <selinux_hook.h>
+#include <selinux_sepolicy.h>
+#include <selinux_event.h>
+#include <kp_log.h>
+
+int kp_log_level = KP_LOG_SILENT;
 
 KPM_NAME("selinux_magisk_access_filter");
 #ifndef SELINUX_VERSION
@@ -60,7 +66,10 @@ KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
 #define APATCH_MANAGER_UID ((uid_t)-1)
 #endif
 
-#define selinux_hook_dbg(fmt, ...) pr_info(fmt, ##__VA_ARGS__)
+/* Every diagnostic goes through the level gate (kp_log.h); nothing prints at the
+ * default level 0 -- a single detector can retry a probe thousands of times and
+ * otherwise floods dmesg past real kernel faults. */
+#define selinux_hook_dbg(fmt, ...) kp_logi(fmt, ##__VA_ARGS__)
 
 static void *g_funcs[16];
 static int g_hooks;
@@ -431,7 +440,6 @@ static u32 g_bypass_context_log_count;
 
 static u32 g_bypass_policy_log_count;
 static u32 g_internal_policy_load_depth;
-static u32 g_procattr_current_count;
 static u32 g_setprocattr_probe_count;
 static u32 g_selinux_setprocattr_probe_count;
 static bool g_clean_policydb_av_disabled;
@@ -440,6 +448,10 @@ static u32 g_status_read_count;
 static u32 g_status_probe_count;
 static u32 g_status_redirect_count;
 static bool g_simple_read_from_buffer_hooked;
+/* Switched on by the post-fs-data "after" event (selinux_event.c) once the clean
+ * deep copy exists: query filters then answer from it instead of the live
+ * policy, exactly like KernelPatch's selinux_hide_post_fs_data finalize step. */
+static bool g_clean_route_enabled;
 static uid_t g_apatch_manager_uid = APATCH_MANAGER_UID;
 
 struct access_probe {
@@ -492,7 +504,6 @@ static const char *current_comm(void);
 static bool current_is_policy_manager(void);
 static bool should_log_live_bypass(uid_t uid);
 static void log_bypass_once(const char *node, uid_t uid, const char *query);
-static void cancel_clean_sidtab_convert(const char *reason);
 static bool use_clean_blob_route(void);
 static bool use_legacy_clean_blob_query(void);
 static bool selinux_49_compat_path(void);
@@ -519,9 +530,6 @@ static bool context_struct_compute_av_intel(struct policydb *policydb,
 static bool magiskinit_process_exists(void);
 static bool try_snapshot_mock_policy(const char *reason);
 static void try_load_clean_policydb_from_blob(const char *reason);
-static bool filter_procattr_current(const char *hook, const char *lsm,
-                                    const char *name, const void *value,
-                                    size_t size);
 static void before_context_struct_compute_av_policydb(hook_fargs6_t *a, void *u);
 static void after_context_struct_compute_av_policydb(hook_fargs6_t *a, void *u);
 static void before_context_struct_compute_av_legacy(hook_fargs5_t *a, void *u);
@@ -1152,7 +1160,7 @@ static void resolve_required_symbols_once(void)
     prepare_symbol_cache();
 
     if (!kallsyms_on_each_symbol) {
-        pr_warn("[selinux_hook] kallsyms_on_each_symbol missing; falling back to exact symbol lookups only\n");
+        kp_logw("[selinux_hook] kallsyms_on_each_symbol missing; falling back to exact symbol lookups only\n");
         for (i = 0; i < SYMBOL_CACHE_COUNT; i++) {
             unsigned long addr;
 
@@ -1181,7 +1189,7 @@ static void resolve_required_symbols_once(void)
     walk_complete = walk_rc == 0 && found > 0;
 
     if (found == 0 && kallsyms_on_each_symbol) {
-        pr_warn("[selinux_hook] kallsyms_on_each_symbol returned no symbols, falling back to kallsyms_lookup_name\n");
+        kp_logw("[selinux_hook] kallsyms_on_each_symbol returned no symbols, falling back to kallsyms_lookup_name\n");
         for (i = 0; i < SYMBOL_CACHE_COUNT; i++) {
             unsigned long addr;
             addr = (unsigned long)kallsyms_lookup_name(g_symbol_cache[i].base);
@@ -1207,7 +1215,7 @@ static void resolve_required_symbols_once(void)
 
     WRITE_ONCE(g_symbol_cache_walk_complete, walk_complete);
     WRITE_ONCE(g_symbol_cache_resolved, true);
-    pr_info("[selinux_hook] symbol cache resolved in one pass: found=%u suffixed=%u missing=%u\n",
+    kp_logi("[selinux_hook] symbol cache resolved in one pass: found=%u suffixed=%u missing=%u\n",
             found, suffixed, missing);
 }
 
@@ -1297,7 +1305,7 @@ static void *lookup_name_numbered_suffix(const char *base)
                 entry->exact = false;
                 entry->suffixed = true;
             }
-            pr_info("[selinux_hook] resolved %s as %s addr=%px\n",
+            kp_logi("[selinux_hook] resolved %s as %s addr=%px\n",
                     base, name, (void *)addr);
             return (void *)addr;
         }
@@ -1308,7 +1316,7 @@ static void *lookup_name_numbered_suffix(const char *base)
 
 static void log_symbol_addr(const char *name, const void *addr)
 {
-    pr_info("[selinux_hook] symbol %-36s %s addr=%px\n",
+    kp_logi("[selinux_hook] symbol %-36s %s addr=%px\n",
             name ?: "(null)", addr ? "found" : "missing", addr);
 }
 
@@ -1471,25 +1479,25 @@ static bool context_struct_compute_av_intel(struct policydb *policydb,
     }
 
     if (unlikely(!tclass || tclass > policydb->symtab[SYM_CLASSES].nprim)) {
-        pr_warn("[selinux_hook] intel_av invalid class %hu\n", tclass);
+        kp_logw("[selinux_hook] intel_av invalid class %hu\n", tclass);
         return false;
     }
 
     if (!policydb->class_val_to_struct) {
-        pr_warn("[selinux_hook] intel_av missing class_val_to_struct policydb=%px\n",
+        kp_logw("[selinux_hook] intel_av missing class_val_to_struct policydb=%px\n",
                 policydb);
         return false;
     }
 
     tclass_datum = policydb->class_val_to_struct[tclass - 1];
     if (!tclass_datum) {
-        pr_warn("[selinux_hook] intel_av missing class datum class=%hu policydb=%px\n",
+        kp_logw("[selinux_hook] intel_av missing class datum class=%hu policydb=%px\n",
                 tclass, policydb);
         return false;
     }
 
     if (!flex_array_get_fn || !avtab_search_node_fn || !avtab_search_node_next_fn) {
-        pr_warn("[selinux_hook] intel_av missing core helpers flex=%px search=%px next=%px\n",
+        kp_logw("[selinux_hook] intel_av missing core helpers flex=%px search=%px next=%px\n",
                 flex_array_get_fn, avtab_search_node_fn, avtab_search_node_next_fn);
         return false;
     }
@@ -1501,7 +1509,7 @@ static bool context_struct_compute_av_intel(struct policydb *policydb,
     tattr = (struct ebitmap *)flex_array_get_fn(policydb->type_attr_map_array,
                                                 tcontext->type - 1);
     if (!sattr || !tattr) {
-        pr_warn("[selinux_hook] intel_av missing attr map s_type=%u t_type=%u sattr=%px tattr=%px policydb=%px\n",
+        kp_logw("[selinux_hook] intel_av missing attr map s_type=%u t_type=%u sattr=%px tattr=%px policydb=%px\n",
                 scontext->type, tcontext->type, sattr, tattr, policydb);
         return false;
     }
@@ -1585,6 +1593,10 @@ static struct sidtab *read_policy_sidtab(void *policy)
     return *(struct sidtab **)policy;
 }
 
+/* KernelPatch's sepolicy deep copy never calls security_load_policy(), so the
+ * sidtab-conversion cancel path (which only served the staged-load bookkeeping)
+ * is not driven from anywhere anymore.  Kept callable so the dead-code warning
+ * does not hide a real problem if a manager needs to cancel a stale convert. */
 static void cancel_clean_sidtab_convert(const char *reason)
 {
     struct sidtab *sidtab;
@@ -1600,14 +1612,14 @@ static void cancel_clean_sidtab_convert(const char *reason)
         return;
 
     if (!sidtab_cancel_convert_fn) {
-        pr_warn("[selinux_hook] CLEAN cannot cancel sidtab convert reason=%s: missing sidtab_cancel_convert\n",
+        kp_logw("[selinux_hook] CLEAN cannot cancel sidtab convert reason=%s: missing sidtab_cancel_convert\n",
                 reason ?: "(null)");
         return;
     }
 
     sidtab = read_policy_sidtab(g_clean_load_state.policy);
     if (!sidtab) {
-        pr_warn("[selinux_hook] CLEAN cannot cancel sidtab convert reason=%s policy=%px sidtab=NULL\n",
+        kp_logw("[selinux_hook] CLEAN cannot cancel sidtab convert reason=%s policy=%px sidtab=NULL\n",
                 reason ?: "(null)", g_clean_load_state.policy);
         return;
     }
@@ -1720,14 +1732,14 @@ static void detect_apatch_manager_uid(void)
     uid_t uid;
 
     if (READ_ONCE(g_apatch_manager_uid) != (uid_t)-1) {
-        pr_info("[selinux_hook] APatch manager uid preset uid=%d\n",
+        kp_logi("[selinux_hook] APatch manager uid preset uid=%d\n",
                 READ_ONCE(g_apatch_manager_uid));
         return;
     }
 
     if (!vmalloc_fn || !vfree_fn || !filp_open_fn || !filp_close_fn ||
         !kernel_read_fn || !vfs_llseek_fn) {
-        pr_warn("[selinux_hook] APatch manager uid detection disabled open=%px close=%px read=%px llseek=%px vmalloc=%px vfree=%px\n",
+        kp_logw("[selinux_hook] APatch manager uid detection disabled open=%px close=%px read=%px llseek=%px vmalloc=%px vfree=%px\n",
                 filp_open_fn, filp_close_fn, kernel_read_fn, vfs_llseek_fn,
                 vmalloc_fn, vfree_fn);
         return;
@@ -1735,14 +1747,14 @@ static void detect_apatch_manager_uid(void)
 
     filp = filp_open_fn(APATCH_PACKAGES_LIST_PATH, O_RDONLY, 0);
     if (!filp || IS_ERR(filp)) {
-        pr_warn("[selinux_hook] APatch manager uid open failed path=%s rc=%ld\n",
+        kp_logw("[selinux_hook] APatch manager uid open failed path=%s rc=%ld\n",
                 APATCH_PACKAGES_LIST_PATH, filp ? PTR_ERR(filp) : -ENOENT);
         return;
     }
 
     len = vfs_llseek_fn(filp, 0, SEEK_END);
     if (len <= 0 || len > APATCH_PACKAGES_LIST_MAX_SIZE) {
-        pr_warn("[selinux_hook] APatch manager uid bad packages.list len=%lld\n", len);
+        kp_logw("[selinux_hook] APatch manager uid bad packages.list len=%lld\n", len);
         filp_close_fn(filp, 0);
         return;
     }
@@ -1750,7 +1762,7 @@ static void detect_apatch_manager_uid(void)
 
     data = vmalloc_fn((unsigned long)len);
     if (!data) {
-        pr_warn("[selinux_hook] APatch manager uid alloc failed len=%lld\n", len);
+        kp_logw("[selinux_hook] APatch manager uid alloc failed len=%lld\n", len);
         filp_close_fn(filp, 0);
         return;
     }
@@ -1759,7 +1771,7 @@ static void detect_apatch_manager_uid(void)
     nread = call_kernel_read_file(filp, data, (size_t)len, &pos);
     filp_close_fn(filp, 0);
     if (nread != len || pos != len) {
-        pr_warn("[selinux_hook] APatch manager uid read failed read=%ld pos=%lld len=%lld\n",
+        kp_logw("[selinux_hook] APatch manager uid read failed read=%ld pos=%lld len=%lld\n",
                 (long)nread, pos, len);
         vfree_fn(data);
         return;
@@ -1767,10 +1779,10 @@ static void detect_apatch_manager_uid(void)
 
     if (parse_apatch_manager_uid((const char *)data, (size_t)len, &uid)) {
         WRITE_ONCE(g_apatch_manager_uid, uid);
-        pr_info("[selinux_hook] APatch manager uid detected package=%s uid=%d\n",
+        kp_logi("[selinux_hook] APatch manager uid detected package=%s uid=%d\n",
                 APATCH_MANAGER_PACKAGE, uid);
     } else {
-        pr_warn("[selinux_hook] APatch manager uid not found package=%s\n",
+        kp_logw("[selinux_hook] APatch manager uid not found package=%s\n",
                 APATCH_MANAGER_PACKAGE);
     }
 
@@ -1807,7 +1819,7 @@ static bool try_snapshot_mock_policy(const char *reason)
     if (!vmalloc_fn)
         return false;
     if (!filp_open_fn || !filp_close_fn || !kernel_read_fn || !vfs_llseek_fn) {
-        pr_warn("[selinux_hook] CLEAN mock policy file read disabled reason=%s open=%px close=%px read=%px llseek=%px\n",
+        kp_logw("[selinux_hook] CLEAN mock policy file read disabled reason=%s open=%px close=%px read=%px llseek=%px\n",
                 reason ?: "(null)", filp_open_fn, filp_close_fn,
                 kernel_read_fn, vfs_llseek_fn);
         return false;
@@ -1815,7 +1827,7 @@ static bool try_snapshot_mock_policy(const char *reason)
 
     filp = filp_open_fn(MAGISK_MOCK_POLICY_PATH, O_RDONLY, 0);
     if (!filp || IS_ERR(filp)) {
-        pr_warn("[selinux_hook] CLEAN mock policy open failed reason=%s path=%s rc=%ld\n",
+        kp_logw("[selinux_hook] CLEAN mock policy open failed reason=%s path=%s rc=%ld\n",
                 reason ?: "(null)", MAGISK_MOCK_POLICY_PATH,
                 filp ? PTR_ERR(filp) : -ENOENT);
         return false;
@@ -1823,7 +1835,7 @@ static bool try_snapshot_mock_policy(const char *reason)
 
     len = vfs_llseek_fn(filp, 0, SEEK_END);
     if (len <= 0 || len > MAGISK_MOCK_POLICY_MAX_SIZE) {
-        pr_warn("[selinux_hook] CLEAN mock policy bad len reason=%s path=%s len=%lld\n",
+        kp_logw("[selinux_hook] CLEAN mock policy bad len reason=%s path=%s len=%lld\n",
                 reason ?: "(null)", MAGISK_MOCK_POLICY_PATH, len);
         filp_close_fn(filp, 0);
         return false;
@@ -1832,7 +1844,7 @@ static bool try_snapshot_mock_policy(const char *reason)
 
     data = vmalloc_fn((unsigned long)len);
     if (!data) {
-        pr_warn("[selinux_hook] CLEAN mock policy alloc failed reason=%s len=%lld\n",
+        kp_logw("[selinux_hook] CLEAN mock policy alloc failed reason=%s len=%lld\n",
                 reason ?: "(null)", len);
         filp_close_fn(filp, 0);
         return false;
@@ -1842,7 +1854,7 @@ static bool try_snapshot_mock_policy(const char *reason)
     nread = call_kernel_read_file(filp, data, (size_t)len, &pos);
     filp_close_fn(filp, 0);
     if (nread != len || pos != len) {
-        pr_warn("[selinux_hook] CLEAN mock policy read failed reason=%s read=%ld pos=%lld len=%lld\n",
+        kp_logw("[selinux_hook] CLEAN mock policy read failed reason=%s read=%ld pos=%lld len=%lld\n",
                 reason ?: "(null)", (long)nread, pos, len);
         if (vfree_fn)
             vfree_fn(data);
@@ -1852,7 +1864,7 @@ static bool try_snapshot_mock_policy(const char *reason)
     WRITE_ONCE(g_clean_policy_has_magisk, buffer_contains_magisk(data, (size_t)len));
     WRITE_ONCE(g_clean_policy_len, (size_t)len);
     WRITE_ONCE(g_clean_policy_blob, data);
-    pr_info("[selinux_hook] CLEAN mock policy snapshot saved reason=%s path=%s blob=%px len=%zu has_magisk=%d\n",
+    kp_logi("[selinux_hook] CLEAN mock policy snapshot saved reason=%s path=%s blob=%px len=%zu has_magisk=%d\n",
             reason ?: "(null)", MAGISK_MOCK_POLICY_PATH, data,
             READ_ONCE(g_clean_policy_len), READ_ONCE(g_clean_policy_has_magisk));
     return true;
@@ -1884,7 +1896,7 @@ static void refresh_policydb_offset(const char *reason, bool allow_fallback)
     if (!policydb_offset_fallback_allowed()) {
         if (!READ_ONCE(g_policydb_offset_fallback_warned)) {
             WRITE_ONCE(g_policydb_offset_fallback_warned, true);
-            pr_warn("[selinux_hook] policydb offset fallback refused reason=%s kver=%x policy=%px policydb=%px: legacy route lacks 4.14 selinux_state baseline\n",
+            kp_logw("[selinux_hook] policydb offset fallback refused reason=%s kver=%x policy=%px policydb=%px: legacy route lacks 4.14 selinux_state baseline\n",
                     reason ?: "(null)", kver, policy, policydb);
         }
         return;
@@ -1934,7 +1946,7 @@ static void try_load_clean_policydb_from_blob(const char *reason)
 
     policydb = (struct policydb *)vmalloc_fn(CLEAN_POLICYDB_ALLOC_SIZE);
     if (!policydb) {
-        pr_warn("[selinux_hook] CLEAN policydb_read alloc failed reason=%s size=%u\n",
+        kp_logw("[selinux_hook] CLEAN policydb_read alloc failed reason=%s size=%u\n",
                 reason ?: "(null)", CLEAN_POLICYDB_ALLOC_SIZE);
         return;
     }
@@ -1944,7 +1956,7 @@ static void try_load_clean_policydb_from_blob(const char *reason)
     fp.len = len;
     rc = policydb_read_fn(policydb, &fp);
     if (rc) {
-        pr_warn("[selinux_hook] CLEAN policydb_read failed reason=%s rc=%d policydb=%px blob=%px len=%zu\n",
+        kp_logw("[selinux_hook] CLEAN policydb_read failed reason=%s rc=%d policydb=%px blob=%px len=%zu\n",
                 reason ?: "(null)", rc, policydb, blob, len);
         if (policydb_destroy_fn)
             policydb_destroy_fn(policydb);
@@ -1955,7 +1967,7 @@ static void try_load_clean_policydb_from_blob(const char *reason)
 
     WRITE_ONCE(g_clean_policydb, policydb);
     WRITE_ONCE(g_clean_policydb_direct, true);
-    pr_info("[selinux_hook] CLEAN policydb_read saved reason=%s policydb=%px blob=%px len=%zu alloc=%u\n",
+    kp_logi("[selinux_hook] CLEAN policydb_read saved reason=%s policydb=%px blob=%px len=%zu alloc=%u\n",
             reason ?: "(null)", policydb, blob, len, CLEAN_POLICYDB_ALLOC_SIZE);
 }
 
@@ -1973,7 +1985,7 @@ static void snapshot_clean_policy(const char *reason)
     if (try_snapshot_mock_policy(reason)) {
         if (use_clean_blob_route()) {
             try_load_clean_policydb_from_blob(reason);
-            pr_info("[selinux_hook] CLEAN mock route reason=%s: blob=%px len=%zu policydb=%px direct=%d\n",
+            kp_logi("[selinux_hook] CLEAN mock route reason=%s: blob=%px len=%zu policydb=%px direct=%d\n",
                     reason ?: "(null)", READ_ONCE(g_clean_policy_blob),
                     READ_ONCE(g_clean_policy_len), READ_ONCE(g_clean_policydb),
                     READ_ONCE(g_clean_policydb_direct) ? 1 : 0);
@@ -1981,7 +1993,7 @@ static void snapshot_clean_policy(const char *reason)
         }
         if (!clean_policydb_redirect_supported()) {
             try_load_clean_policydb_from_blob(reason);
-            pr_info("[selinux_hook] CLEAN legacy mock blob route reason=%s: blob=%px len=%zu policydb=%px\n",
+            kp_logi("[selinux_hook] CLEAN legacy mock blob route reason=%s: blob=%px len=%zu policydb=%px\n",
                     reason ?: "(null)", READ_ONCE(g_clean_policy_blob),
                     READ_ONCE(g_clean_policy_len), READ_ONCE(g_clean_policydb));
             return;
@@ -1996,7 +2008,7 @@ static void snapshot_clean_policy(const char *reason)
 
     rc = call_security_read_policy(&data, &len);
     if (rc || !data || !len) {
-        pr_warn("[selinux_hook] clean policy snapshot failed reason=%s rc=%d data=%px len=%zu\n",
+        kp_logw("[selinux_hook] clean policy snapshot failed reason=%s rc=%d data=%px len=%zu\n",
                 reason ?: "(null)", rc, data, len);
         if (data)
             if (vfree_fn)
@@ -2012,14 +2024,14 @@ static void snapshot_clean_policy(const char *reason)
 
     if (!clean_policydb_redirect_supported()) {
         try_load_clean_policydb_from_blob(reason);
-        pr_info("[selinux_hook] CLEAN legacy blob route reason=%s: blob=%px len=%zu policydb=%px\n",
+        kp_logi("[selinux_hook] CLEAN legacy blob route reason=%s: blob=%px len=%zu policydb=%px\n",
                 reason ?: "(null)", data, len, READ_ONCE(g_clean_policydb));
         return;
     }
 
     if (use_clean_blob_route()) {
         try_load_clean_policydb_from_blob(reason);
-        pr_info("[selinux_hook] CLEAN 5.10-6.1 route reason=%s: skip staged security_load_policy, blob=%px len=%zu policydb=%px direct=%d\n",
+        kp_logi("[selinux_hook] CLEAN 5.10-6.1 route reason=%s: skip staged security_load_policy, blob=%px len=%zu policydb=%px direct=%d\n",
                 reason ?: "(null)", data, len, READ_ONCE(g_clean_policydb),
                 READ_ONCE(g_clean_policydb_direct) ? 1 : 0);
         return;
@@ -2034,7 +2046,7 @@ load_clean_policy:
 
     if (!security_load_policy_has_load_state()) {
         try_load_clean_policydb_from_blob(reason);
-        pr_info("[selinux_hook] CLEAN policy load skipped reason=%s: legacy security_load_policy commits live policy, blob fallback active\n",
+        kp_logi("[selinux_hook] CLEAN policy load skipped reason=%s: legacy security_load_policy commits live policy, blob fallback active\n",
                 reason ?: "(null)");
         return;
     }
@@ -2054,7 +2066,7 @@ load_clean_policy:
                              g_clean_load_state.policy, READ_ONCE(g_clean_policydb),
                              g_clean_load_state.convert_data);
         } else {
-            pr_warn("[selinux_hook] CLEAN policy load failed rc=%d policy=%px\n",
+            kp_logw("[selinux_hook] CLEAN policy load failed rc=%d policy=%px\n",
                     rc, g_clean_load_state.policy);
         }
     }
@@ -2521,7 +2533,7 @@ static bool enter_clean_eval_scope(void)
         if (empty < 0) {
             if (g_raw_spin_unlock_fn)
         g_raw_spin_unlock_fn(&g_scopes_lock);
-            pr_warn("[selinux_hook] clean eval scope slots exhausted task=%px comm=%s\n",
+            kp_logw("[selinux_hook] clean eval scope slots exhausted task=%px comm=%s\n",
                     task, current_comm());
             return false;
         }
@@ -2609,7 +2621,7 @@ static bool enter_status_read_scope(void)
         if (empty < 0) {
             if (g_raw_spin_unlock_fn)
         g_raw_spin_unlock_fn(&g_scopes_lock);
-            pr_warn("[selinux_hook] status read scope slots exhausted task=%px comm=%s\n",
+            kp_logw("[selinux_hook] status read scope slots exhausted task=%px comm=%s\n",
                     task, current_comm());
             return false;
         }
@@ -2711,6 +2723,8 @@ static bool current_status_read_scope_patched(void)
     return patched;
 }
 
+/* Legacy blob-string probe, superseded by the sepolicy deep copy.  Kept as the
+ * fallback for the pre-4.15 path, where the ss/ ABI is not trustable. */
 static int clean_policy_context_to_sid(const char *query, u32 *out_sid)
 {
     const char *ctx;
@@ -2724,12 +2738,18 @@ static int clean_policy_context_to_sid(const char *query, u32 *out_sid)
     if (!len)
         return -EINVAL;
 
-    if (!READ_ONCE(g_clean_policy_blob))
-        return 1; /* 没有可用的 clean blob，交给上层走别的判断 */
+    if (!READ_ONCE(g_clean_policy_blob) && !selinux_sepolicy_backup_ready())
+        return 1; /* 没有可用的 clean 策略，交给上层走别的判断 */
 
-    if (out_sid)
-        *out_sid = 0;
+    /* Prefer the deep copy: it answers with the real policydb instead of
+     * scanning the serialized blob for a type name. */
+    if (selinux_sepolicy_backup_ready()) {
+        gfp_t gfp = (gfp_t)0xcc0u; /* __GFP_RECLAIM | __GFP_IO | __GFP_FS */
+        int rc = selinux_sepolicy_context_str_to_sid(ctx, out_sid, gfp);
+        return rc;
+    }
 
+    *out_sid = 0;
     return clean_context_exists(ctx) ? 0 : -EINVAL;
 }
 
@@ -2822,11 +2842,11 @@ static void try_complete_deferred_write_op_install(const char *reason)
     if (rc) {
         /* Restore the deferred flag so a later policy_commit can retry. */
         WRITE_ONCE(g_write_op_install_deferred, true);
-        pr_warn("[selinux_hook] deferred install_write_op_hooks failed reason=%s rc=%d\n",
+        kp_logw("[selinux_hook] deferred install_write_op_hooks failed reason=%s rc=%d\n",
                 reason ? reason : "(null)", rc);
         return;
     }
-    pr_info("[selinux_hook] deferred install_write_op_hooks completed reason=%s\n",
+    kp_logi("[selinux_hook] deferred install_write_op_hooks completed reason=%s\n",
             reason ? reason : "(null)");
 }
 
@@ -2951,7 +2971,7 @@ static void before_context_struct_compute_av_legacy(hook_fargs5_t *a, void *u)
         }
 
         WRITE_ONCE(g_clean_policydb_av_disabled, true);
-        pr_warn("[selinux_hook] legacy clean policydb AV disabled kver=%x policydb=%px tclass=%hu; falling back to live compute\n",
+        kp_logw("[selinux_hook] legacy clean policydb AV disabled kver=%x policydb=%px tclass=%hu; falling back to live compute\n",
                 kver, clean_pdb, tclass);
     }
 
@@ -2969,7 +2989,7 @@ static void before_sel_write_access(hook_fargs4_t *a, void *u)
     // if (current_uid() < 10000 || current_is_policy_manager()) {
     //     return; 
     // }
-    // pr_info("[selinux_hook] before_sel_write_access called uid=%u\n", current_uid());
+    // kp_logi("[selinux_hook] before_sel_write_access called uid=%u\n", current_uid());
     const char *query = (const char *)a->arg1;
     size_t size = (size_t)a->arg2;
     size_t sample_len;
@@ -2991,6 +3011,30 @@ static void before_sel_write_access(hook_fargs4_t *a, void *u)
         return;
     }
 
+    /* KernelPatch parity (my_write_access): the stock handler always runs, and
+     * only its policy lookup redirects to the clean deep copy inside this
+     * clean_eval window.  An early -EINVAL here would skip avc_has_perm /
+     * slow_avc_audit and leave the request absent from the audit stream, which
+     * is itself detectable. */
+    if (selinux_sepolicy_query_hooks_ready() && g_clean_route_enabled) {
+        n = READ_ONCE(g_clean_access_count) + 1;
+        WRITE_ONCE(g_clean_access_count, n);
+        slot = n & (ACCESS_PROBE_SLOTS - 1);
+        g_probes[slot].id = n;
+        g_probes[slot].uid = uid;
+        g_probes[slot].node = "access";
+        copy_bytes(g_probes[slot].query, sample, ACCESS_SAMPLE_MAX);
+
+        a->local.data1 = n;
+        a->local.data2 = slot;
+        a->local.data0 = 3;
+        if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_QUERY) == 0)
+            a->local.data3 = 1;
+        else
+            a->local.data0 = 0;
+        return;
+    }
+
     if (dirtysepolicy_avd_seqno_probe(sample, sample_len)) {
         long ret;
 
@@ -3006,7 +3050,7 @@ static void before_sel_write_access(hook_fargs4_t *a, void *u)
         copy_bytes(g_probes[slot].query, sample, ACCESS_SAMPLE_MAX);
 
         ret = write_clean_access_seqno_response((char *)a->arg1, size);
-        pr_info("[selinux_hook] DIRTYSEPOLICY clean avd seqno /sys/fs/selinux/access #%u uid=%d comm=%s ret=%ld query=\"%s\"\n",
+        kp_logi("[selinux_hook] DIRTYSEPOLICY clean avd seqno /sys/fs/selinux/access #%u uid=%d comm=%s ret=%ld query=\"%s\"\n",
                 n, uid, current_comm(), ret, sample);
         a->skip_origin = 1;
         a->ret = (ret > 0) ? (uint64_t)ret : (uint64_t)-EINVAL;
@@ -3024,7 +3068,7 @@ static void before_sel_write_access(hook_fargs4_t *a, void *u)
         g_probes[slot].uid = uid;
         g_probes[slot].node = "access";
         copy_bytes(g_probes[slot].query, sample, ACCESS_SAMPLE_MAX);
-        pr_info("[selinux_hook] DIRTYSEPOLICY deny /sys/fs/selinux/access #%u uid=%d comm=%s query=\"%s\"\n",
+        kp_logi("[selinux_hook] DIRTYSEPOLICY deny /sys/fs/selinux/access #%u uid=%d comm=%s query=\"%s\"\n",
                 n, uid, current_comm(), sample);
         a->skip_origin = 1;
         a->ret = -EINVAL;
@@ -3044,7 +3088,7 @@ static void before_sel_write_access(hook_fargs4_t *a, void *u)
             g_probes[slot].uid = uid;
             g_probes[slot].node = "access";
             copy_bytes(g_probes[slot].query, sample, ACCESS_SAMPLE_MAX);
-            pr_info("[selinux_hook] DIRTYSEPOLICY deny /sys/fs/selinux/access 4.9 #%u uid=%d comm=%s query=\"%s\"\n",
+            kp_logi("[selinux_hook] DIRTYSEPOLICY deny /sys/fs/selinux/access 4.9 #%u uid=%d comm=%s query=\"%s\"\n",
                     n, uid, current_comm(), sample);
             a->skip_origin = 1;
             a->ret = -EINVAL;
@@ -3142,10 +3186,33 @@ static void before_sel_write_context(hook_fargs4_t *a, void *u)
         g_probes[slot].uid = uid;
         g_probes[slot].node = "context";
         copy_bytes(g_probes[slot].query, sample, ACCESS_SAMPLE_MAX);
-        pr_info("[selinux_hook] DIRTYSEPOLICY hide /sys/fs/selinux/context #%u uid=%d comm=%s query=\"%s\"\n",
+        kp_logi("[selinux_hook] DIRTYSEPOLICY hide /sys/fs/selinux/context #%u uid=%d comm=%s query=\"%s\"\n",
                 n, uid, current_comm(), sample);
         a->skip_origin = 1;
         a->ret = -EINVAL;
+        return;
+    }
+
+    /* KernelPatch parity (my_write_context): run the stock handler inside the
+     * clean_eval window; the context lookup inside it answers from the deep
+     * copy, so manager-only contexts read as "invalid" exactly the way a stock
+     * device would, without a synthetic early return. */
+    if (selinux_sepolicy_query_hooks_ready() && g_clean_route_enabled) {
+        n = READ_ONCE(g_clean_access_count) + 1;
+        WRITE_ONCE(g_clean_access_count, n);
+        slot = n & (ACCESS_PROBE_SLOTS - 1);
+        g_probes[slot].id = n;
+        g_probes[slot].uid = uid;
+        g_probes[slot].node = "context";
+        copy_bytes(g_probes[slot].query, sample, ACCESS_SAMPLE_MAX);
+
+        a->local.data1 = n;
+        a->local.data2 = slot;
+        a->local.data0 = 3;
+        if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_QUERY) == 0)
+            a->local.data3 = 1;
+        else
+            a->local.data0 = 0;
         return;
     }
 
@@ -3162,7 +3229,7 @@ static void before_sel_write_context(hook_fargs4_t *a, void *u)
             g_probes[slot].uid = uid;
             g_probes[slot].node = "context";
             copy_bytes(g_probes[slot].query, sample, ACCESS_SAMPLE_MAX);
-            pr_info("[selinux_hook] DIRTYSEPOLICY hide /sys/fs/selinux/context 4.9 #%u uid=%d comm=%s query=\"%s\"\n",
+            kp_logi("[selinux_hook] DIRTYSEPOLICY hide /sys/fs/selinux/context 4.9 #%u uid=%d comm=%s query=\"%s\"\n",
                     n, uid, current_comm(), sample);
             a->skip_origin = 1;
             a->ret = -EINVAL;
@@ -3224,8 +3291,12 @@ static void after_sel_write_common(hook_fargs4_t *a, void *u)
     mode = (u32)a->local.data0;
     id = (u32)a->local.data1;
     slot = (u32)a->local.data2;
-    if (a->local.data3)
-        leave_clean_eval_scope();
+    if (a->local.data3) {
+        if (mode == 3)
+            selinux_sepolicy_clean_eval_leave();
+        else
+            leave_clean_eval_scope();
+    }
 
     probe = &g_probes[slot];
     if (probe->id != id)
@@ -3244,19 +3315,23 @@ static void after_sel_write_common(hook_fargs4_t *a, void *u)
     }
 
     if (mode == 2) {
+        if (id <= 32)
+            selinux_hook_dbg("[selinux_hook] CLEAN /sys/fs/selinux/%s #%u uid=%d comm=%s clean_ret=%ld clean_policy=%px clean_policydb=%px blob=%px len=%zu query=\"%s\"\n",
+                             probe->node ?: "?", id, probe->uid, current_comm(), live_ret,
+                             g_clean_load_state.policy, READ_ONCE(g_clean_policydb),
+                             READ_ONCE(g_clean_policy_blob), READ_ONCE(g_clean_policy_len),
+                             probe->query);
+        return;
+    }
+
+    /* Every app spawn runs these queries, so log a bounded sample instead of
+     * one line per query (observed: 27k lines from zygote alone). */
+    if (id <= 32)
         selinux_hook_dbg("[selinux_hook] CLEAN /sys/fs/selinux/%s #%u uid=%d comm=%s clean_ret=%ld clean_policy=%px clean_policydb=%px blob=%px len=%zu query=\"%s\"\n",
                          probe->node ?: "?", id, probe->uid, current_comm(), live_ret,
                          g_clean_load_state.policy, READ_ONCE(g_clean_policydb),
                          READ_ONCE(g_clean_policy_blob), READ_ONCE(g_clean_policy_len),
                          probe->query);
-        return;
-    }
-
-    selinux_hook_dbg("[selinux_hook] CLEAN /sys/fs/selinux/%s #%u uid=%d comm=%s clean_ret=%ld clean_policy=%px clean_policydb=%px blob=%px len=%zu query=\"%s\"\n",
-                     probe->node ?: "?", id, probe->uid, current_comm(), live_ret,
-                     g_clean_load_state.policy, READ_ONCE(g_clean_policydb),
-                     READ_ONCE(g_clean_policy_blob), READ_ONCE(g_clean_policy_len),
-                     probe->query);
 }
 
 #define SELINUX_PTE_VALID (1UL << 0)
@@ -3379,7 +3454,7 @@ static ssize_t run_sel_write_op_filter(const char *node, sel_write_op_fn origin,
     before(&a, NULL);
     if (!a.skip_origin) {
         if (!origin) {
-            pr_warn("[selinux_hook] missing original write_op for %s\n", node ?: "?");
+            kp_logw("[selinux_hook] missing original write_op for %s\n", node ?: "?");
             a.ret = -EINVAL;
         } else {
             a.ret = (uint64_t)origin((struct file *)a.arg0, (char *)a.arg1, (size_t)a.arg2);
@@ -3423,7 +3498,7 @@ static int install_write_op_hooks(void)
         write_op = (sel_write_op_fn *)lookup_name_optional_suffix("write_op");
         log_symbol_addr("write_op", write_op);
         if (!write_op) {
-            pr_err("[selinux_hook] write_op missing on 4.9\n");
+            kp_loge("[selinux_hook] write_op missing on 4.9\n");
             return -ENOENT;
         }
 
@@ -3431,18 +3506,18 @@ static int install_write_op_hooks(void)
         g_write_op_access_slot = &write_op[SEL_WRITE_OP_ACCESS];
 
         if (!READ_ONCE(*g_write_op_context_slot)) {
-            pr_err("[selinux_hook] write_op context slot is empty\n");
+            kp_loge("[selinux_hook] write_op context slot is empty\n");
             return -ENOENT;
         }
         if (!READ_ONCE(*g_write_op_access_slot)) {
-            pr_err("[selinux_hook] write_op access slot is empty\n");
+            kp_loge("[selinux_hook] write_op access slot is empty\n");
             return -ENOENT;
         }
 
         rc = hotpatch_write_op_slot(g_write_op_access_slot, hooked_sel_write_access,
                                     &g_orig_write_op_access);
         if (rc) {
-            pr_err("[selinux_hook] patch write_op access failed rc=%d\n", rc);
+            kp_loge("[selinux_hook] patch write_op access failed rc=%d\n", rc);
             return rc;
         }
         g_write_op_access_patched = true;
@@ -3450,31 +3525,31 @@ static int install_write_op_hooks(void)
         rc = hotpatch_write_op_slot(g_write_op_context_slot, hooked_sel_write_context,
                                     &g_orig_write_op_context);
         if (rc) {
-            pr_err("[selinux_hook] patch write_op context failed rc=%d\n", rc);
+            kp_loge("[selinux_hook] patch write_op context failed rc=%d\n", rc);
             uninstall_write_op_hooks();
             return rc;
         }
         g_write_op_context_patched = true;
 
-        pr_info("[selinux_hook] hook sel_write_context argc=3 mode=write_op[5] 4.9\n");
-        pr_info("[selinux_hook] hook sel_write_access argc=3 mode=write_op[6] 4.9\n");
+        kp_logi("[selinux_hook] hook sel_write_context argc=3 mode=write_op[5] 4.9\n");
+        kp_logi("[selinux_hook] hook sel_write_access argc=3 mode=write_op[6] 4.9\n");
         return 0;
     }
 
     /* Non-4.9 / 非 4.9：保持原来的 direct-symbol-first hook 顺序。 */
     if (addr_access) {
         g_funcs[g_hooks++] = (void *)addr_access;
-        pr_info("[selinux_hook] hook sel_write_access argc=3 mode=direct\n");
+        kp_logi("[selinux_hook] hook sel_write_access argc=3 mode=direct\n");
         hook_wrap((void *)addr_access, 3, before_sel_write_access, after_sel_write_common, NULL);
         selinux_hook_dbg("[selinux_hook] inline hook sel_write_access @ %lx\n", addr_access);
 
         if (addr_context) {
             g_funcs[g_hooks++] = (void *)addr_context;
-            pr_info("[selinux_hook] hook sel_write_context argc=3 mode=direct\n");
+            kp_logi("[selinux_hook] hook sel_write_context argc=3 mode=direct\n");
             hook_wrap((void *)addr_context, 3, before_sel_write_context, after_sel_write_common, NULL);
             selinux_hook_dbg("[selinux_hook] inline hook sel_write_context @ %lx\n", addr_context);
         } else {
-            pr_warn("[selinux_hook] sel_write_context not found, context hook skipped\n");
+            kp_logw("[selinux_hook] sel_write_context not found, context hook skipped\n");
         }
         return 0;
     }
@@ -3504,7 +3579,7 @@ static int install_write_op_hooks(void)
      * instead of failing relocation.
      */
     if (!write_op_slot_fallback_allowed()) {
-        pr_warn("[selinux_hook] sel_write_access unresolved; keep 4.14 compatibility path and skip write_op[%d/%d] fallback kver=%x\n",
+        kp_logw("[selinux_hook] sel_write_access unresolved; keep 4.14 compatibility path and skip write_op[%d/%d] fallback kver=%x\n",
                 SEL_WRITE_OP_CONTEXT, SEL_WRITE_OP_ACCESS, kver);
         return 0;
     }
@@ -3512,7 +3587,7 @@ static int install_write_op_hooks(void)
     write_op = (sel_write_op_fn *)lookup_name_optional_suffix("write_op");
     log_symbol_addr("write_op", write_op);
     if (!write_op) {
-        pr_err("[selinux_hook] cannot find sel_write_access or write_op\n");
+        kp_loge("[selinux_hook] cannot find sel_write_access or write_op\n");
         return -ENOENT;
     }
 
@@ -3520,14 +3595,14 @@ static int install_write_op_hooks(void)
     g_write_op_access_slot = &write_op[SEL_WRITE_OP_ACCESS];
 
     if (!READ_ONCE(*g_write_op_access_slot)) {
-        pr_err("[selinux_hook] write_op access slot is empty\n");
+        kp_loge("[selinux_hook] write_op access slot is empty\n");
         return -ENOENT;
     }
 
     rc = hotpatch_write_op_slot(g_write_op_access_slot, hooked_sel_write_access,
                                 &g_orig_write_op_access);
     if (rc) {
-        pr_err("[selinux_hook] patch write_op access failed rc=%d\n", rc);
+        kp_loge("[selinux_hook] patch write_op access failed rc=%d\n", rc);
         return rc;
     }
     g_write_op_access_patched = true;
@@ -3536,13 +3611,13 @@ static int install_write_op_hooks(void)
         rc = hotpatch_write_op_slot(g_write_op_context_slot, hooked_sel_write_context,
                                     &g_orig_write_op_context);
         if (rc) {
-            pr_err("[selinux_hook] patch write_op context failed rc=%d\n", rc);
+            kp_loge("[selinux_hook] patch write_op context failed rc=%d\n", rc);
             uninstall_write_op_hooks();
             return rc;
         }
         g_write_op_context_patched = true;
     } else {
-        pr_warn("[selinux_hook] write_op context slot is empty\n");
+        kp_logw("[selinux_hook] write_op context slot is empty\n");
     }
 
     selinux_hook_dbg("[selinux_hook] write_op hooks installed access=%px->%px context=%px->%px\n",
@@ -3558,7 +3633,7 @@ static void uninstall_write_op_hooks(void)
     if (g_write_op_context_patched && g_write_op_context_slot && g_orig_write_op_context) {
         rc = hotpatch_write_op_slot(g_write_op_context_slot, g_orig_write_op_context, NULL);
         if (rc)
-            pr_warn("[selinux_hook] restore write_op context failed rc=%d\n", rc);
+            kp_logw("[selinux_hook] restore write_op context failed rc=%d\n", rc);
     }
     g_write_op_context_patched = false;
     g_write_op_context_slot = NULL;
@@ -3567,7 +3642,7 @@ static void uninstall_write_op_hooks(void)
     if (g_write_op_access_patched && g_write_op_access_slot && g_orig_write_op_access) {
         rc = hotpatch_write_op_slot(g_write_op_access_slot, g_orig_write_op_access, NULL);
         if (rc)
-            pr_warn("[selinux_hook] restore write_op access failed rc=%d\n", rc);
+            kp_logw("[selinux_hook] restore write_op access failed rc=%d\n", rc);
     }
     g_write_op_access_patched = false;
     g_write_op_access_slot = NULL;
@@ -3583,112 +3658,34 @@ static void uninstall_inline_hooks(void)
     g_hooks = 0;
 }
 
-static bool filter_procattr_current(const char *hook, const char *lsm,
-                                    const char *name, const void *value,
-                                    size_t size)
-{
-    char sample[ACCESS_SAMPLE_MAX];
-    size_t sample_len;
-    uid_t uid;
-    u32 n;
-    bool clean_checked = false;
-    bool blocked;
-    bool manager;
-    int clean_ret = 0;
-    u32 clean_sid = 0;
 
-    if (!str_eq_lit(name, "current"))
-        return false;
-
-    sample[0] = '\0';
-    sample_len = value && size ? copy_query_sample(sample, (const char *)value, size) : 0;
-    /*
-     * 4.9 setprocattr path / 4.9 setprocattr 路径：
-     * avoid clean policydb helpers with device-specific ABI; only block known
-     * DirtySepolicy probes while allowing manager/root callers through.
-     */
-    if (selinux_49_compat_path()) {
-        uid = current_uid();
-        manager = (uid < 10000) || current_is_policy_manager();
-        if (!manager && (dirtysepolicy_context_should_hide(sample) ||
-                         legacy_should_block_access_query(sample, sample_len)))
-            clean_ret = -EINVAL;
-        blocked = !manager && clean_ret == -EINVAL;
-
-        n = READ_ONCE(g_procattr_current_count) + 1;
-        WRITE_ONCE(g_procattr_current_count, n);
-        pr_info("[selinux_hook] AUDIT /proc/self/attr/current 4.9 #%u hook=%s lsm=%s uid=%d comm=%s name_ptr=%px value=%px size=%zu sample_len=%zu manager=%d action=%s forced_ret=%d query=\"%s\"\n",
-                n, hook ?: "?", lsm ?: "-", uid, current_comm(), name, value, size,
-                sample_len, manager, blocked ? "block" : "pass", blocked ? -EINVAL : 0,
-                sample);
-        return blocked;
-    }
-
-    manager = current_is_policy_manager();
-    if (!manager) {
-        if (dirtysepolicy_context_should_hide(sample)) {
-            clean_checked = true;
-            clean_ret = -EINVAL;
-        } else if (!READ_ONCE(g_clean_policydb) && READ_ONCE(g_clean_policy_blob) &&
-            legacy_should_block_access_query(sample, sample_len)) {
-            clean_checked = true;
-            clean_ret = -EINVAL;
-        } else {
-            clean_ret = clean_policy_context_to_sid(sample, &clean_sid);
-            clean_checked = clean_ret <= 0;
-        }
-    }
-    blocked = !manager && clean_ret == -EINVAL;
-
-    uid = current_uid();
-    n = READ_ONCE(g_procattr_current_count) + 1;
-    WRITE_ONCE(g_procattr_current_count, n);
-
-    pr_info("[selinux_hook] AUDIT /proc/self/attr/current #%u hook=%s lsm=%s uid=%d comm=%s name_ptr=%px value=%px size=%zu sample_len=%zu manager=%d clean_checked=%d clean_ret=%d clean_sid=%u clean_policydb=%px action=%s forced_ret=%d query=\"%s\"\n",
-            n, hook ?: "?", lsm ?: "-", uid, current_comm(), name, value, size,
-            sample_len, manager, clean_checked,
-            clean_ret, clean_sid, READ_ONCE(g_clean_policydb),
-            blocked ? "block" : "pass", blocked ? -EINVAL : 0, sample);
-    return blocked;
-}
-
-/* Hook: security_setprocattr(lsm, name, value, size) */
+/* Hook: security_setprocattr(lsm, name, value, size)
+ *
+ * KernelPatch parity (my_setprocattr): for app uids writing "current", enter the
+ * clean_eval window around the *stock* call instead of answering here.  The
+ * original handler then does its normal permission checks, audit record and
+ * sidtab update; only the policy lookup inside redirects to the deep copy. */
 static void before_security_setprocattr(hook_fargs4_t *a, void *u)
 {
     const char *lsm = (const char *)a->arg0;
     const char *name = (const char *)a->arg1;
-    const void *value = (const void *)a->arg2;
-    size_t size = (size_t)a->arg3;
-    u32 n;
+    uid_t uid = current_uid();
 
-    n = READ_ONCE(g_setprocattr_probe_count);
-    if (n < 16) {
-        n++;
-        WRITE_ONCE(g_setprocattr_probe_count, n);
-        pr_info("[selinux_hook] PROBE security_setprocattr4 #%u uid=%d comm=%s arg0=%px arg1=%px arg2=%px arg3=%zu\n",
-                n, current_uid(), current_comm(), (void *)a->arg0,
-                (void *)a->arg1, (void *)a->arg2, size);
-    }
+    a->local.data3 = 0;
 
-    if (str_eq_lit(lsm, "current")) {
-        if (!filter_procattr_current("security_setprocattr_compat3", NULL,
-                                     lsm, (const void *)a->arg1,
-                                     (size_t)a->arg2))
-            return;
-
-        a->skip_origin = 1;
-        a->ret = -EINVAL;
-        return;
-    }
-
-    if (lsm && !str_eq_lit(lsm, "selinux"))
+    if (uid < 10000 || !name || !str_eq_lit(name, "current"))
         return;
 
-    if (!filter_procattr_current("security_setprocattr", lsm, name, value, size))
+    /* The 4-arg form may deliver "current" either as lsm or as name depending on
+     * kernel version/LSM count; both land on the same stock handler. */
+    if (!(str_eq_lit(lsm, "current") || str_eq_lit(lsm, "selinux") || !lsm))
         return;
 
-    a->skip_origin = 1;
-    a->ret = -EINVAL;
+    if (!g_clean_route_enabled || !selinux_sepolicy_query_hooks_ready())
+        return;
+
+    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_SETPROCATTR) == 0)
+        a->local.data3 = 1;
 }
 
 
@@ -3701,24 +3698,29 @@ static void before_task_setprocattr_49(hook_fargs4_t *a, const char *hook,
                                        u32 *counter)
 {
     const char *name = (const char *)a->arg1;
-    const void *value = (const void *)a->arg2;
     size_t size = (size_t)a->arg3;
     u32 n;
 
+    a->local.data3 = 0;
+
     n = READ_ONCE(*counter);
-    if (n < 16) {
+    if (n < 16 && kp_log_at_least(KP_LOG_INFO)) {
         n++;
         WRITE_ONCE(*counter, n);
-        pr_info("[selinux_hook] PROBE %s #%u uid=%d comm=%s task=%px arg1=%px arg2=%px arg3=%zu\n",
+        kp_logi("[selinux_hook] PROBE %s #%u uid=%d comm=%s task=%px arg1=%px arg2=%px arg3=%zu\n",
                 hook, n, current_uid(), current_comm(), (void *)a->arg0,
                 (void *)a->arg1, (void *)a->arg2, size);
     }
 
-    if (!filter_procattr_current(hook, NULL, name, value, size))
+    /* 4.9 keeps the stock handler too: enter the clean window and let the
+     * original function run its own checks. */
+    if (current_uid() < 10000 || !name || !str_eq_lit(name, "current"))
+        return;
+    if (!g_clean_route_enabled || !selinux_sepolicy_query_hooks_ready())
         return;
 
-    a->skip_origin = 1;
-    a->ret = -EINVAL;
+    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_SETPROCATTR) == 0)
+        a->local.data3 = 1;
 }
 
 /* Hook: Xiaomi/Polaris 4.9 security_setprocattr(task, name, value, size) */
@@ -3735,53 +3737,65 @@ static void before_selinux_setprocattr_task_49(hook_fargs4_t *a, void *u)
                                &g_selinux_setprocattr_probe_count);
 }
 
-/* Hook: legacy security_setprocattr(name, value, size) */
+/* Leaves the clean_eval window opened by the matching before hook. */
+static void after_procattr_common(hook_fargs4_t *a, void *u)
+{
+    if (!a->local.data3)
+        return;
+    a->local.data3 = 0;
+    selinux_sepolicy_clean_eval_leave();
+}
 
+static void after_security_setprocattr(hook_fargs4_t *a, void *u)
+{
+    after_procattr_common(a, u);
+}
+
+static void after_security_setprocattr_legacy(hook_fargs4_t *a, void *u)
+{
+    after_procattr_common(a, u);
+}
+
+static void after_selinux_setprocattr(hook_fargs4_t *a, void *u)
+{
+    after_procattr_common(a, u);
+}
+
+/* Hook: legacy security_setprocattr(name, value, size)
+ *
+ * Same shape as the 4-arg form: enter the clean window and let the stock
+ * handler answer.  Value/name offsets differ, the policy redirection does not. */
 static void before_security_setprocattr_legacy(hook_fargs3_t *a, void *u)
 {
     const char *name = (const char *)a->arg0;
-    const void *value = (const void *)a->arg1;
-    size_t size = (size_t)a->arg2;
-    u32 n;
+    uid_t uid = current_uid();
 
-    n = READ_ONCE(g_setprocattr_probe_count);
-    if (n < 16) {
-        n++;
-        WRITE_ONCE(g_setprocattr_probe_count, n);
-        pr_info("[selinux_hook] PROBE security_setprocattr3 #%u uid=%d comm=%s arg0=%px arg1=%px arg2=%zu\n",
-                n, current_uid(), current_comm(), (void *)a->arg0,
-                (void *)a->arg1, size);
-    }
+    a->local.data3 = 0;
 
-    if (!filter_procattr_current("security_setprocattr", NULL, name, value, size))
+    if (uid < 10000 || !name || !str_eq_lit(name, "current"))
+        return;
+    if (!g_clean_route_enabled || !selinux_sepolicy_query_hooks_ready())
         return;
 
-    a->skip_origin = 1;
-    a->ret = -EINVAL;
+    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_SETPROCATTR) == 0)
+        a->local.data3 = 1;
 }
 
 /* Hook fallback: selinux_setprocattr(name, value, size) */
 static void before_selinux_setprocattr(hook_fargs3_t *a, void *u)
 {
     const char *name = (const char *)a->arg0;
-    const void *value = (const void *)a->arg1;
-    size_t size = (size_t)a->arg2;
-    u32 n;
+    uid_t uid = current_uid();
 
-    n = READ_ONCE(g_selinux_setprocattr_probe_count);
-    if (n < 16) {
-        n++;
-        WRITE_ONCE(g_selinux_setprocattr_probe_count, n);
-        pr_info("[selinux_hook] PROBE selinux_setprocattr #%u uid=%d comm=%s arg0=%px arg1=%px arg2=%zu\n",
-                n, current_uid(), current_comm(), (void *)a->arg0,
-                (void *)a->arg1, size);
-    }
+    a->local.data3 = 0;
 
-    if (!filter_procattr_current("selinux_setprocattr", NULL, name, value, size))
+    if (uid < 10000 || !name || !str_eq_lit(name, "current"))
+        return;
+    if (!g_clean_route_enabled || !selinux_sepolicy_query_hooks_ready())
         return;
 
-    a->skip_origin = 1;
-    a->ret = -EINVAL;
+    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_SETPROCATTR) == 0)
+        a->local.data3 = 1;
 }
 
 static ssize_t copy_clean_status_to_user(char __user *buf, size_t count,
@@ -3957,7 +3971,7 @@ static void before_sel_read_handle_status(hook_fargs4_t *a, void *u)
     }
 
     if (probe <= 16)
-        pr_info("[selinux_hook] STATUS probe #%u uid=%d comm=%s file=%px buf=%px count=%zu ppos=%px pos_before=%lld ret=%zd pos_after=%lld copy=%s clean_version=%u clean_sequence=%u clean_policyload=%u\n",
+        kp_logi("[selinux_hook] STATUS probe #%u uid=%d comm=%s file=%px buf=%px count=%zu ppos=%px pos_before=%lld ret=%zd pos_after=%lld copy=%s clean_version=%u clean_sequence=%u clean_policyload=%u\n",
                 probe, uid, current_comm(), (void *)a->arg0,
                 (void *)a->arg1, (size_t)a->arg2, (void *)a->arg3,
                 pos_before, ret, pos_after, g_copy_to_user_name ?: "compat_copy_to_user",
@@ -4004,7 +4018,7 @@ static void after_sel_read_handle_status(hook_fargs4_t *a, void *u)
 
     probe = (u32)a->local.data1;
     if (probe <= 16)
-        pr_info("[selinux_hook] STATUS probe #%u uid=%u comm=%s mode=simple_read ret=%ld pos_before=%lld pos_after=%lld\n",
+        kp_logi("[selinux_hook] STATUS probe #%u uid=%u comm=%s mode=simple_read ret=%ld pos_before=%lld pos_after=%lld\n",
                 probe, (u32)a->local.data3, current_comm(), (long)a->ret,
                 (loff_t)a->local.data2, pos_after);
 
@@ -4045,7 +4059,7 @@ static void before_simple_read_from_buffer(hook_fargs5_t *a, void *u)
     n = READ_ONCE(g_status_redirect_count) + 1;
     WRITE_ONCE(g_status_redirect_count, n);
     if (n <= 16)
-        pr_info("[selinux_hook] STATUS v3 simple_read patch #%u uid=%d comm=%s to=%px count=%zu ppos=%px from=%px available=%zu old=%u,%u,%u,%u,%u clean=%u,%u,%u,%u,%u bytes=%02x %02x %02x %02x\n",
+        kp_logi("[selinux_hook] STATUS v3 simple_read patch #%u uid=%d comm=%s to=%px count=%zu ppos=%px from=%px available=%zu old=%u,%u,%u,%u,%u clean=%u,%u,%u,%u,%u bytes=%02x %02x %02x %02x\n",
                 n, current_uid(), current_comm(), (void *)a->arg0,
                 (size_t)a->arg1, (void *)a->arg2, from,
                 (size_t)a->arg4,
@@ -4094,13 +4108,13 @@ static void before_security_read_policy_common(hook_fargs4_t *a, void **out_data
     }
 
     if (!vmalloc_fn) {
-        pr_warn("[selinux_hook] CLEAN policy read copy disabled: vmalloc unavailable\n");
+        kp_logw("[selinux_hook] CLEAN policy read copy disabled: vmalloc unavailable\n");
         return;
     }
 
     copy = vmalloc_fn(len);
     if (!copy) {
-        pr_warn("[selinux_hook] CLEAN policy read copy alloc failed len=%zu; fallback=live\n",
+        kp_logw("[selinux_hook] CLEAN policy read copy alloc failed len=%zu; fallback=live\n",
                 len);
         return;
     }
@@ -4136,17 +4150,22 @@ static long init(const char *args, const char *event, void *__user r)
     int rc;
 
     selinux_hook_dbg("[selinux_hook] init event=%s\n", event ?: "(null)");
-
     /* Initialize clean status bytes based on kernel version */
     fill_clean_status_bytes(g_clean_status_bytes);
     selinux_hook_dbg("[selinux_hook] clean status: kver=%u.%u seq=%u pload=%u\n",
                      (unsigned)(kver >> 16), (unsigned)((kver >> 8) & 0xff),
                      get_u32_le(g_clean_status_bytes + 4),
                      get_u32_le(g_clean_status_bytes + 12));
-    pr_info("[selinux_hook] kernel kver=%x legacy_blob=%d blob_route=%d\n",
+    kp_logi("[selinux_hook] kernel kver=%x legacy_blob=%d blob_route=%d\n",
             kver, use_legacy_clean_blob_query() ? 1 : 0,
             use_clean_blob_route() ? 1 : 0);
     resolve_required_symbols_once();
+
+    /* Ported KernelPatch sepolicy subsystem: resolve the ss/ ABI, install the
+     * query redirects and the policy-load capture hook.  The clean deep copy
+     * itself is taken from the post-fs-data "before" event (see
+     * selinux_event.c), where the live policy is still the boot policy. */
+    selinux_hook_event_init();
 
     /* Raw spinlock helpers — kfunc wrappers are not exported on this kernel,
      * so resolve through kallsyms and call via function pointer.  The locks
@@ -4156,7 +4175,7 @@ static long init(const char *args, const char *event, void *__user r)
     g_raw_spin_lock_fn = (raw_spin_lock_fn_t)lookup_name_optional_suffix("_raw_spin_lock");
     g_raw_spin_unlock_fn = (raw_spin_unlock_fn_t)lookup_name_optional_suffix("_raw_spin_unlock");
     if (!g_raw_spin_lock_fn || !g_raw_spin_unlock_fn)
-        pr_warn("[selinux_hook] raw_spin_lock/unlock unresolved: lock=%px unlock=%px; scope/cache lock will be a no-op\n",
+        kp_logw("[selinux_hook] raw_spin_lock/unlock unresolved: lock=%px unlock=%px; scope/cache lock will be a no-op\n",
                 g_raw_spin_lock_fn, g_raw_spin_unlock_fn);
 
     copy_from_kernel_nofault_fn = (void *)lookup_name_optional_suffix("copy_from_kernel_nofault");
@@ -4176,7 +4195,7 @@ static long init(const char *args, const char *event, void *__user r)
         }
     }
     if (!copy_to_user_nofault_fn && !copy_to_user_raw_fn)
-        pr_warn("[selinux_hook] cannot find raw copy_to_user, status hook will use compat_copy_to_user fallback\n");
+        kp_logw("[selinux_hook] cannot find raw copy_to_user, status hook will use compat_copy_to_user fallback\n");
     vmalloc_fn = (void *)lookup_name_optional_suffix("vmalloc");
     if (!vmalloc_fn)
         vmalloc_fn = (void *)lookup_name_optional_suffix("vmalloc_noprof");
@@ -4188,9 +4207,9 @@ static long init(const char *args, const char *event, void *__user r)
     vfs_llseek_fn = (void *)lookup_name_optional_suffix("vfs_llseek");
     g_selinux_state = lookup_name_optional_suffix("selinux_state");
     if (!init_task_ptr)
-        pr_warn("[selinux_hook] cannot find init_task, mock policy process gate disabled\n");
+        kp_logw("[selinux_hook] cannot find init_task, mock policy process gate disabled\n");
     if (!filp_open_fn || !filp_close_fn || !kernel_read_fn || !vfs_llseek_fn)
-        pr_warn("[selinux_hook] cannot find file-read symbols: filp_open=%px filp_close=%px kernel_read=%px vfs_llseek=%px\n",
+        kp_logw("[selinux_hook] cannot find file-read symbols: filp_open=%px filp_close=%px kernel_read=%px vfs_llseek=%px\n",
                 filp_open_fn, filp_close_fn, kernel_read_fn, vfs_llseek_fn);
     /* 4.9 only / 仅 4.9：解析 APatch 管理器 UID，供 current_is_policy_manager() 使用。 */
     if (selinux_49_compat_path())
@@ -4225,41 +4244,41 @@ static long init(const char *args, const char *event, void *__user r)
     log_symbol_addr("type_attribute_bounds_av", (void *)type_attribute_bounds_av_fn);
     log_symbol_addr("selinux_policy_cancel", (void *)selinux_policy_cancel_fn);
     log_symbol_addr("sidtab_cancel_convert", (void *)sidtab_cancel_convert_fn);
-    pr_info("[selinux_hook] compat route: state_calls=%d policydb_redirect=%d policydb_offset_fallback=%d write_op_fallback=%d load_state=%d\n",
+    kp_logi("[selinux_hook] compat route: state_calls=%d policydb_redirect=%d policydb_offset_fallback=%d write_op_fallback=%d load_state=%d\n",
             selinux_compat_call_needed() ? 1 : 0,
             clean_policydb_redirect_supported() ? 1 : 0,
             policydb_offset_fallback_allowed() ? 1 : 0,
             write_op_slot_fallback_allowed() ? 1 : 0,
             security_load_policy_has_load_state() ? 1 : 0);
     if (selinux_compat_call_needed())
-        pr_info("[selinux_hook] SELinux compat calls enabled kver=%x state=%px\n",
+        kp_logi("[selinux_hook] SELinux compat calls enabled kver=%x state=%px\n",
                 kver, g_selinux_state);
     if (!sidtab_cancel_convert_fn)
-        pr_warn("[selinux_hook] cannot find sidtab_cancel_convert, clean snapshot may leave live policy busy\n");
+        kp_logw("[selinux_hook] cannot find sidtab_cancel_convert, clean snapshot may leave live policy busy\n");
     /*
      * 4.9 security_read_policy ABI is vendor-specific / 4.9 该 helper ABI 依机型变化：
      * skip snapshot and hook on 4.9; non-4.9 keeps the existing clean-policy path.
      */
     if (!security_read_policy_fn) {
-        pr_warn("[selinux_hook] cannot find security_read_policy, clean policy snapshot disabled\n");
+        kp_logw("[selinux_hook] cannot find security_read_policy, clean policy snapshot disabled\n");
     } else if (selinux_49_compat_path()) {
-        pr_warn("[selinux_hook] skip security_read_policy snapshot on 4.9: helper ABI is device-specific\n");
+        kp_logw("[selinux_hook] skip security_read_policy snapshot on 4.9: helper ABI is device-specific\n");
     } else {
         snapshot_clean_policy("module_init");
     }
     if (!security_context_to_sid_fn)
-        pr_warn("[selinux_hook] cannot find security_context_to_sid, procattr clean policydb query will use blob fallback\n");
+        kp_logw("[selinux_hook] cannot find security_context_to_sid, procattr clean policydb query will use blob fallback\n");
     if (!policydb_read_fn || !policydb_destroy_fn)
-        pr_warn("[selinux_hook] cannot find policydb_read/policydb_destroy, legacy clean policydb disabled\n");
+        kp_logw("[selinux_hook] cannot find policydb_read/policydb_destroy, legacy clean policydb disabled\n");
     if (!flex_array_get_fn || !avtab_search_node_fn || !avtab_search_node_next_fn)
-        pr_warn("[selinux_hook] intel_av missing core lookup helpers flex_array_get=%px avtab_search_node=%px avtab_search_node_next=%px\n",
+        kp_logw("[selinux_hook] intel_av missing core lookup helpers flex_array_get=%px avtab_search_node=%px avtab_search_node_next=%px\n",
                 flex_array_get_fn, avtab_search_node_fn, avtab_search_node_next_fn);
     if (!cond_compute_av_fn)
-        pr_warn("[selinux_hook] intel_av cannot find cond_compute_av, conditional av rules will be skipped\n");
+        kp_logw("[selinux_hook] intel_av cannot find cond_compute_av, conditional av rules will be skipped\n");
     if (!constraint_expr_eval_fn)
-        pr_warn("[selinux_hook] intel_av cannot find constraint_expr_eval, class constraints will be skipped\n");
+        kp_logw("[selinux_hook] intel_av cannot find constraint_expr_eval, class constraints will be skipped\n");
     if (!type_attribute_bounds_av_fn)
-        pr_warn("[selinux_hook] intel_av cannot find type_attribute_bounds_av, type bounds masking will be skipped\n");
+        kp_logw("[selinux_hook] intel_av cannot find type_attribute_bounds_av, type bounds masking will be skipped\n");
 
     if (security_read_policy_fn) {
         /* Non-4.9 only / 仅非 4.9：4.9 不进入 g_hooks++，避免按错误 ABI hook。 */
@@ -4267,13 +4286,13 @@ static long init(const char *args, const char *event, void *__user r)
             int argc = selinux_state_arg_required() ? 3 : 2;
 
             g_funcs[g_hooks++] = (void *)security_read_policy_fn;
-            pr_info("[selinux_hook] hook security_read_policy argc=%d\n", argc);
+            kp_logi("[selinux_hook] hook security_read_policy argc=%d\n", argc);
             if (selinux_state_arg_required())
                 hook_wrap((void *)security_read_policy_fn, 3, before_security_read_policy_compat, NULL, NULL);
             else
                 hook_wrap((void *)security_read_policy_fn, 2, before_security_read_policy, NULL, NULL);
         } else {
-            pr_info("[selinux_hook] skip security_read_policy hook on 4.9: helper ABI is device-specific\n");
+            kp_logi("[selinux_hook] skip security_read_policy hook on 4.9: helper ABI is device-specific\n");
         }
     }
 
@@ -4285,7 +4304,7 @@ static long init(const char *args, const char *event, void *__user r)
         hook_wrap((void *)addr, 5, before_simple_read_from_buffer,
                   after_simple_read_from_buffer, NULL);
     } else {
-        pr_warn("[selinux_hook] cannot find simple_read_from_buffer, status hook will use direct user copy fallback\n");
+        kp_logw("[selinux_hook] cannot find simple_read_from_buffer, status hook will use direct user copy fallback\n");
     }
 
     addr = (unsigned long)lookup_name_optional_suffix("sel_read_handle_status");
@@ -4295,7 +4314,7 @@ static long init(const char *args, const char *event, void *__user r)
         hook_wrap((void *)addr, 4, before_sel_read_handle_status,
                   after_sel_read_handle_status, NULL);
     } else {
-        pr_warn("[selinux_hook] cannot find sel_read_handle_status, status read hook skipped\n");
+        kp_logw("[selinux_hook] cannot find sel_read_handle_status, status read hook skipped\n");
     }
 
     /* Hook the mmap handler; Android libselinux uses mmap() not read(). */
@@ -4305,7 +4324,7 @@ static long init(const char *args, const char *event, void *__user r)
         selinux_hook_dbg("[selinux_hook] hook sel_mmap_handle_status argc=2\n");
         hook_wrap((void *)addr, 2, NULL, after_sel_mmap_handle_status, NULL);
     } else {
-        pr_warn("[selinux_hook] cannot find sel_mmap_handle_status, status mmap patch skipped\n");
+        kp_logw("[selinux_hook] cannot find sel_mmap_handle_status, status mmap patch skipped\n");
     }
 
     /* Freeze status page sequence/policyload on old kernels */
@@ -4317,7 +4336,7 @@ static long init(const char *args, const char *event, void *__user r)
         selinux_hook_dbg("[selinux_hook] hook selinux_status_update_seqlock argc=%d kver=%x\n", argc, kver);
         hook_wrap((void *)addr, argc, before_selinux_status_update_seqlock, NULL, NULL);
     } else {
-        pr_warn("[selinux_hook] cannot find selinux_status_update_seqlock\n");
+        kp_logw("[selinux_hook] cannot find selinux_status_update_seqlock\n");
     }
 
     addr = (unsigned long)lookup_name_optional_suffix("selinux_status_update_policyload");
@@ -4328,11 +4347,11 @@ static long init(const char *args, const char *event, void *__user r)
         selinux_hook_dbg("[selinux_hook] hook selinux_status_update_policyload argc=%d kver=%x\n", argc, kver);
         hook_wrap((void *)addr, argc, before_selinux_status_update_policyload, NULL, NULL);
     } else {
-        pr_warn("[selinux_hook] cannot find selinux_status_update_policyload\n");
+        kp_logw("[selinux_hook] cannot find selinux_status_update_policyload\n");
     }
 
     if (!security_load_policy_fn) {
-        pr_warn("[selinux_hook] cannot find security_load_policy, live policy load audit disabled\n");
+        kp_logw("[selinux_hook] cannot find security_load_policy, live policy load audit disabled\n");
     } else {
         selinux_hook_dbg("[selinux_hook] security_load_policy hook skipped; clean snapshots call it directly\n");
     }
@@ -4351,12 +4370,14 @@ static long init(const char *args, const char *event, void *__user r)
             selinux_hook_dbg("[selinux_hook] hook security_setprocattr argc=%d\n",
                              setprocattr_lsm_arg ? 4 : 3);
             if (setprocattr_lsm_arg)
-                hook_wrap((void *)addr, 4, before_security_setprocattr, NULL, NULL);
+                hook_wrap((void *)addr, 4, before_security_setprocattr,
+                          after_security_setprocattr, NULL);
             else
-                hook_wrap((void *)addr, 3, before_security_setprocattr_legacy, NULL, NULL);
+                hook_wrap((void *)addr, 3, before_security_setprocattr_legacy,
+                          after_security_setprocattr_legacy, NULL);
         }
     } else {
-        pr_warn("[selinux_hook] cannot find security_setprocattr\n");
+        kp_logw("[selinux_hook] cannot find security_setprocattr\n");
     }
 
     addr = (unsigned long)lookup_name_optional_suffix("selinux_setprocattr");
@@ -4368,10 +4389,11 @@ static long init(const char *args, const char *event, void *__user r)
         } else {
             g_funcs[g_hooks++] = (void *)addr;
             selinux_hook_dbg("[selinux_hook] hook selinux_setprocattr argc=3\n");
-            hook_wrap((void *)addr, 3, before_selinux_setprocattr, NULL, NULL);
+            hook_wrap((void *)addr, 3, before_selinux_setprocattr,
+                      after_selinux_setprocattr, NULL);
         }
     } else {
-        pr_warn("[selinux_hook] cannot find selinux_setprocattr\n");
+        kp_logw("[selinux_hook] cannot find selinux_setprocattr\n");
     }
 
     if (event_is_post_init(event) || READ_ONCE(g_selinux_ready)) {
@@ -4381,7 +4403,7 @@ static long init(const char *args, const char *event, void *__user r)
             return rc;
         }
     } else {
-        pr_info("[selinux_hook] deferring install_write_op_hooks until SELinux ready (event=%s)\n",
+        kp_logi("[selinux_hook] deferring install_write_op_hooks until SELinux ready (event=%s)\n",
                 event ? event : "(null)");
         WRITE_ONCE(g_write_op_install_deferred, true);
     }
@@ -4396,67 +4418,96 @@ static long init(const char *args, const char *event, void *__user r)
         addr = (unsigned long)lookup_name_numbered_suffix("context_struct_compute_av");
     if (addr) {
         if (selinux_49_compat_path()) {
-            pr_info("[selinux_hook] skip context_struct_compute_av on 4.9: helper ABI is device-specific\n");
+            kp_logi("[selinux_hook] skip context_struct_compute_av on 4.9: helper ABI is device-specific\n");
         } else if (clean_policydb_redirect_supported()) {
             g_funcs[g_hooks++] = (void *)addr;
-            pr_info("[selinux_hook] hook context_struct_compute_av argc=6\n");
+            kp_logi("[selinux_hook] hook context_struct_compute_av argc=6\n");
             hook_wrap((void *)addr, 6, before_context_struct_compute_av_policydb,
                       after_context_struct_compute_av_policydb, NULL);
         } else {
             g_funcs[g_hooks++] = (void *)addr;
-            pr_info("[selinux_hook] hook legacy context_struct_compute_av argc=5\n");
+            kp_logi("[selinux_hook] hook legacy context_struct_compute_av argc=5\n");
             hook_wrap((void *)addr, 5, before_context_struct_compute_av_legacy, NULL, NULL);
         }
     } else {
-        pr_warn("[selinux_hook] cannot find context_struct_compute_av\n");
+        kp_logw("[selinux_hook] cannot find context_struct_compute_av\n");
     }
 
     addr = (unsigned long)lookup_name_optional_suffix("string_to_context_struct");
     if (addr) {
         if (selinux_49_compat_path()) {
-            pr_info("[selinux_hook] skip string_to_context_struct on 4.9: helper ABI is device-specific\n");
+            kp_logi("[selinux_hook] skip string_to_context_struct on 4.9: helper ABI is device-specific\n");
         } else if (clean_policydb_redirect_supported()) {
             g_funcs[g_hooks++] = (void *)addr;
-            pr_info("[selinux_hook] hook string_to_context_struct argc=5\n");
+            kp_logi("[selinux_hook] hook string_to_context_struct argc=5\n");
             hook_wrap((void *)addr, 5, before_policydb_arg0, NULL, NULL);
         } else {
-            pr_info("[selinux_hook] skip legacy string_to_context_struct policydb redirect\n");
+            kp_logi("[selinux_hook] skip legacy string_to_context_struct policydb redirect\n");
         }
     } else {
-        pr_warn("[selinux_hook] cannot find string_to_context_struct\n");
+        kp_logw("[selinux_hook] cannot find string_to_context_struct\n");
     }
 
     addr = (unsigned long)lookup_name_optional_suffix("selinux_complete_init");
     if (addr) {
         if (selinux_49_compat_path()) {
-            pr_info("[selinux_hook] skip selinux_complete_init on 4.9: helper ABI is device-specific\n");
+            kp_logi("[selinux_hook] skip selinux_complete_init on 4.9: helper ABI is device-specific\n");
         } else {
             g_funcs[g_hooks++] = (void *)addr;
-            pr_info("[selinux_hook] hook selinux_complete_init argc=0\n");
+            kp_logi("[selinux_hook] hook selinux_complete_init argc=0\n");
             hook_wrap((void *)addr, 0, NULL, after_selinux_complete_init, NULL);
         }
     } else {
-        pr_warn("[selinux_hook] cannot find selinux_complete_init\n");
+        kp_logw("[selinux_hook] cannot find selinux_complete_init\n");
     }
 
     addr = (unsigned long)lookup_name_optional_suffix("selinux_policy_commit");
     if (addr) {
         if (selinux_49_compat_path()) {
-            pr_info("[selinux_hook] skip selinux_policy_commit on 4.9: helper ABI is device-specific\n");
+            kp_logi("[selinux_hook] skip selinux_policy_commit on 4.9: helper ABI is device-specific\n");
         } else {
             int argc = selinux_state_arg_required() ? 2 : 1;
 
             g_funcs[g_hooks++] = (void *)addr;
-            pr_info("[selinux_hook] hook selinux_policy_commit argc=%d mode=%s\n",
+            kp_logi("[selinux_hook] hook selinux_policy_commit argc=%d mode=%s\n",
                     argc, selinux_state_arg_required() ? "state+load_state" : "load_state");
             hook_wrap((void *)addr, argc, NULL, after_selinux_policy_commit, NULL);
         }
     } else {
-        pr_warn("[selinux_hook] cannot find selinux_policy_commit\n");
+        kp_logw("[selinux_hook] cannot find selinux_policy_commit\n");
     }
 
     selinux_hook_dbg("[selinux_hook] %d hooks installed\n", g_hooks);
     return 0;
+}
+
+/*
+ * Finalize step for the post-fs-data "after" event.
+ *
+ * Corresponds to KernelPatch's selinux_hide_post_fs_data("after"): by now the
+ * clean deep copy exists (taken at "before" while the policy was still stock)
+ * and apd/Magisk have finished their policy reloads, so the filters may start
+ * answering from the copy.  Also completes any write_op install that had to be
+ * deferred until SELinux was ready.
+ */
+int selinux_hook_enable_clean_policy(void)
+{
+    int rc = 0;
+
+    if (!selinux_sepolicy_backup_ready()) {
+        kp_logw("[selinux_hook] enable: no clean sepolicy copy, staying on the live policy\n");
+        rc = -ENOENT;
+    } else {
+        WRITE_ONCE(g_clean_route_enabled, true);
+        kp_logi("[selinux_hook] enable: clean-policy route on (hooks_ready=%d)\n",
+                selinux_sepolicy_query_hooks_ready() ? 1 : 0);
+    }
+
+    /* A deferred write_op install can only be completed once SELinux is up. */
+    if (READ_ONCE(g_write_op_install_deferred))
+        try_complete_deferred_write_op_install("post_fs_data_after");
+
+    return rc;
 }
 
 static long exit_(void *__user r)
@@ -4493,26 +4544,66 @@ static long exit_(void *__user r)
     selinux_hook_dbg("[selinux_hook] exited\n");
     return 0;
 }
+/*
+ * ctl0 command surface:
+ *   status            -> report the clean-copy / clean-route state
+ *   route on|off      -> toggle the clean-policy route manually
+ *   snapshot          -> re-check the deep copy against the live policy
+ *   cancel-convert    -> cancel a stale staged sidtab conversion (diagnostics)
+ * Anything else returns the same "success resp" ack as before.
+ */
 static long control(const char* args, char* __user out_msg, int outlen) {
-
-    int rc = 0;
-    char echo[64];
+    char echo[192];
+    const char *cmd = args ? args : "";
 
     zero_bytes(echo, sizeof(echo));
-    if (rc < 0) {
-    sprintf(echo, "error, rc=%d\n", rc);
-        logke("fg_sram_write %s", echo);
-        if (out_msg) {
-            compat_copy_to_user(out_msg, echo, sizeof(echo));
-            return 1;
+
+    if (str_eq_lit(cmd, "status")) {
+        sprintf(echo, "ready=%d route=%d hooks=%d dirty=%d initsid=%u log=%d\n",
+                selinux_sepolicy_backup_ready() ? 1 : 0,
+                g_clean_route_enabled ? 1 : 0,
+                selinux_sepolicy_query_hooks_ready() ? 1 : 0,
+                selinux_sepolicy_snapshot_dirty() ? 1 : 0,
+                selinux_sepolicy_init_max_sid(),
+                READ_ONCE(kp_log_level));
+    } else if (str_eq_lit(cmd, "snapshot")) {
+        int rc = selinux_sepolicy_snapshot();
+        sprintf(echo, "snapshot rc=%d ready=%d dirty=%d\n", rc,
+                selinux_sepolicy_backup_ready() ? 1 : 0,
+                selinux_sepolicy_snapshot_dirty() ? 1 : 0);
+    } else if (str_eq_lit(cmd, "route on")) {
+        int rc = selinux_hook_enable_clean_policy();
+        sprintf(echo, "route on rc=%d\n", rc);
+    } else if (str_eq_lit(cmd, "route off")) {
+        WRITE_ONCE(g_clean_route_enabled, false);
+        sprintf(echo, "route off\n");
+    } else if (str_eq_lit(cmd, "cancel-convert")) {
+        cancel_clean_sidtab_convert("ctl0");
+        sprintf(echo, "cancel-convert done\n");
+    } else if (cmd[0] == 'l' && cmd[1] == 'o' && cmd[2] == 'g' && cmd[3] == ' ') {
+        /* Log level gate: 0 silent (default), 1 errors, 2 +warnings, 3 full. */
+        int level = cmd[4] - '0';
+
+        if (cmd[4] >= '0' && cmd[4] <= '3' && cmd[5] == '\0') {
+            WRITE_ONCE(kp_log_level, level);
+            sprintf(echo, "log level %d\n", level);
+        } else {
+            sprintf(echo, "log level must be 0..3\n");
         }
+    } else if (str_eq_lit(cmd, "probe")) {
+        /* Legacy blob-string probe, kept for the pre-4.15 fallback path and for
+         * comparing it against the deep copy while debugging. */
+        u32 sid = 0;
+        int prc = clean_policy_context_to_sid("u:r:magisk:s0", &sid);
+        sprintf(echo, "probe magisk rc=%d sid=%u\n", prc, sid);
     } else {
         sprintf(echo, "success resp\n");
-        logki("fg_sram_write %s", echo);
-        if (out_msg) {
-            compat_copy_to_user(out_msg, echo, sizeof(echo));
-            return 0;
-        }
+    }
+
+    kp_logi("ctl0 %s -> %s", cmd, echo);
+    if (out_msg) {
+        compat_copy_to_user(out_msg, echo, sizeof(echo));
+        return 0;
     }
     return 0;
 }

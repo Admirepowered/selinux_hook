@@ -1,14 +1,14 @@
 {
     "metamodule": false,
     "summary": {
-        "en": "For APatch hide dirty selinux rules",
-        "zh": "隐藏脏的selinux规则"
+        "en": "Hide dirty SELinux rules from APatch",
+        "zh": "隐藏脏的 SELinux 规则"
     },
     "modulename": "APatch selinux_hook",
     "authors": ["APatch Modules Team"],
     "license": "GPL-2.0-only",
     "moduleid": "selinux_magisk_access_filter",
-    "version": "1.1.6.1",
-    "VersionCode": 10000,
-    "downloadUrl": "https://cdn.admirecn.de/selinux_hook_1.1.6.1.kpm"
+    "version": "1.2.0",
+    "VersionCode": 10200,
+    "downloadUrl": "https://github.com/Admirepowered/selinux_hook/releases/download/1.2.0/selinux_hook_1.2.0.kpm"
 }
